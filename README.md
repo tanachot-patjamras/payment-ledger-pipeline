@@ -44,21 +44,7 @@ Measured locally on Docker Desktop (Windows + WSL 2, single consumer worker — 
 
 ## 2. System Architecture & Accounting Guarantees
 
-```mermaid
-flowchart LR
-    SIM["Payment Simulator<br/>(Chaos Injection + CSV)"] -->|"key = payment_id<br/>(6 Partitions)"| KAFKA["Apache Kafka (KRaft)<br/>payment.events"]
-    SIM -->|"Non-zero net +<br/>controlled discrepancies"| CSV["data/bank_settlement.csv"]
-
-    KAFKA -->|"Micro-batch consume<br/>manual offset commit"| WORKER["Ledger Consumer Worker<br/>(Pydantic + Savepoints)"]
-    WORKER -->|"Data / Business Error"| DLQ["Kafka DLQ<br/>payment.dlq"]
-    WORKER -->|"ACID Double-Entry<br/>Append-Only + Zero-Sum Trigger"| PG["PostgreSQL 16<br/>Ledger / Pending / Dup / DLQ"]
-
-    PG -->|"SQL HAVING SUM <> 0<br/>+ optional --since/--until"| RECON["Reconciliation Job<br/>(SHA-256 Audit)"]
-    CSV --> RECON
-    RECON -->|"Runs & Discrepancies"| PG
-
-    PG -->|"Auto-provisioned<br/>3-Row Dashboard"| GRAFANA["Grafana 11.4<br/>(127.0.0.1:3000)"]
-```
+![System Architecture](docs/architecture.jpeg)
 
 The engine is organized into five decoupled stages to enforce **strict accounting invariants, fault isolation, and auditability**:
 
@@ -166,6 +152,7 @@ uv run pytest tests/unit -v --cov=src/domain
 ├── .github/workflows/
 │   └── ci.yml                          # Ruff, format, mypy --strict, and unit tests with coverage
 ├── docs/
+│   ├── architecture.jpeg               # End-to-end system architecture diagram
 │   └── grafana_dashboard.png           # Auto-provisioned 3-row Grafana operational dashboard preview
 ├── grafana/
 │   └── provisioning/
