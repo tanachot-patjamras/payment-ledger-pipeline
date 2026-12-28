@@ -44,19 +44,25 @@ Measured locally on Docker Desktop (Windows + WSL 2, single consumer worker — 
 
 ## 2. System Architecture & Accounting Guarantees
 
-![System Architecture](docs/architecture.jpeg)
+![Payment Ledger System Architecture](docs/architecture.jpg)
 
-The engine is organized into five decoupled stages to enforce **strict accounting invariants, fault isolation, and auditability**:
+The engine is structured into **five decoupled stages** enforcing **strict double-entry invariants, fault isolation, and end-to-end auditability**:
 
-1. **Chaos Event Producer (`src/simulator.py`):** Publishes payment streams keyed by `payment_id` across 6 Kafka partitions (`payment.events`) with configurable duplicates, out-of-order `REFUNDED` before `PAID`, and poison payloads, while generating a ground-truth `data/bank_settlement.csv` with controlled discrepancies.
-2. **Micro-Batch Consumer & Savepoint Isolation (`src/consumer.py`):** Consumes micro-batches with `enable_auto_commit=False`, validates JSON/Pydantic v2 contracts in memory *before* opening a DB transaction, and executes each event inside a nested PostgreSQL `SAVEPOINT` so a single invalid event never rolls back valid siblings.
-3. **Atomic Out-of-Order Resolution & Error Separation (`src/infra/db.py`, `src/infra/kafka_client.py`):** `REFUNDED` arriving before `PAID` parks in `pending_events` with its original `(kafka_partition, kafka_offset)` and settles atomically via `FOR UPDATE` when `PAID` arrives. Non-retryable data/business errors route to `payment.dlq` + `dead_letter_events`; transient DB/infra errors retry with exponential backoff (`0.5s`–`8.0s`) and never commit offsets or drop events to DLQ.
-4. **Database-Enforced Accounting Invariants (`sql/init.sql`):**
-   - `CHECK` constraint enforcing `DEBIT = +amount` and `CREDIT = -amount` (`NUMERIC(18, 2)`).
-   - Append-only triggers blocking `UPDATE` and `DELETE` on `ledger_transactions` and `ledger_entries`.
-   - `DEFERRABLE INITIALLY DEFERRED` constraint trigger verifying `SUM(signed_amount) = 0.00` per `tx_id` at `COMMIT`.
-   - `UNIQUE (idempotency_key)` for safe replay deduplication + `UNIQUE (payment_id, event_type)` preventing double-pay/double-refund across distinct keys.
-5. **Batch Reconciliation & Operational Boundaries (`src/reconcile.py`, `grafana/`):** Compares SQL-aggregated `CUSTOMER_CLEARING` net balances against `bank_settlement.csv` (recording SHA-256 `file_hash`, match rate, and exact `Decimal` diffs) and exposes an auto-provisioned 3-row Grafana dashboard. All Docker ports bind to `127.0.0.1` only, with `scram-sha-256` Postgres auth and parameterized SQL throughout.
+1. **Simulation & Ingestion (`src/simulator.py`, `Apache Kafka`):**
+   - Publishes chaotic payment streams keyed by `payment_id` across **6 Kafka partitions** (`payment.events`) with configurable duplicates, out-of-order `REFUNDED` before `PAID`, and poison payloads.
+   - Simultaneously generates a ground-truth `data/bank_settlement.csv` containing controlled discrepancies for downstream reconciliation testing.
+2. **Processing & Consumption (`src/consumer.py`):**
+   - Consumes micro-batches with `enable_auto_commit=False` (manual offset commits only after durable PostgreSQL persistence).
+   - Validates JSON/Pydantic v2 contracts in memory *before* opening a DB transaction and executes each event inside a nested PostgreSQL `SAVEPOINT`, ensuring a single invalid record never rolls back valid siblings.
+3. **Storage & Dead-Letter (`sql/init.sql`, `src/infra/db.py`, `src/infra/kafka_client.py`):**
+   - **PostgreSQL 16 ACID Ledger:** Enforces `CHECK` constraints (`DEBIT = +amount`, `CREDIT = -amount` in `NUMERIC(18, 2)`), append-only triggers blocking `UPDATE`/`DELETE`, a `DEFERRABLE INITIALLY DEFERRED` zero-sum trigger (`SUM(signed_amount) = 0.00` per `tx_id` at `COMMIT`), `UNIQUE (idempotency_key)` replay protection, and `UNIQUE (payment_id, event_type)` double-pay/double-refund prevention.
+   - **Out-of-Order & Error Isolation:** `REFUNDED` arriving before `PAID` parks in `pending_events` and settles atomically via `FOR UPDATE` upon `PAID` arrival. Non-retryable data/business errors route to `payment.dlq` + `dead_letter_events`, while transient DB/infra errors retry with exponential backoff (`0.5s`–`8.0s`) without dropping events or committing offsets.
+4. **Reconciliation & Audit (`src/reconcile.py`):**
+   - Runs SQL-aggregated `CUSTOMER_CLEARING` net-balance queries (`HAVING SUM(signed_amount) <> 0`, with optional `--since` / `--until` UTC windows) and cross-verifies against `data/bank_settlement.csv`.
+   - Records SHA-256 `file_hash`, match rate, and exact `Decimal` discrepancies (`AMOUNT_MISMATCH`, `MISSING_IN_BANK`, `MISSING_IN_LEDGER`) with zero false positives on refunded payments.
+5. **Monitoring & Observability (`grafana/`, `docker-compose.yml`):**
+   - Exposes an auto-provisioned 3-row **Grafana 11.4** dashboard (`127.0.0.1:3000`) tracking live financial integrity, consumer throughput, DLQ/pending queues, and reconciliation status.
+   - All Docker ports bind strictly to `127.0.0.1` with `scram-sha-256` PostgreSQL authentication and parameterized SQL throughout.
 
 ### Architecture Trade-Offs (Local V1 vs Cloud Production V2)
 
@@ -152,7 +158,7 @@ uv run pytest tests/unit -v --cov=src/domain
 ├── .github/workflows/
 │   └── ci.yml                          # Ruff, format, mypy --strict, and unit tests with coverage
 ├── docs/
-│   ├── architecture.jpeg               # End-to-end system architecture diagram
+│   ├── architecture.jpg                # End-to-end 5-stage event-driven architecture diagram
 │   └── grafana_dashboard.png           # Auto-provisioned 3-row Grafana operational dashboard preview
 ├── grafana/
 │   └── provisioning/
